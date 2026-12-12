@@ -1810,7 +1810,7 @@ killAuraCooldownSlider = addSlider(AuraSection, "kill_aura_cooldown", {
 end)
 
 -- Grab & Anti Grab (Simultaneous 2-Arm & 2-Leg Aura)
-addToggle(GrabCombatSection, "antiGrab", "Anti Grab (2 Arms & 2 Legs)", "Simultaneously hits both arms and both legs of anyone grabbing you", function(value)
+addToggle(GrabCombatSection, "broke limb", "Simultaneously hits both arms and both leg", function(value)
 	state.antiGrab = value
 	setLocked(antiGrabCooldownSlider, not value)
 	setLocked(antiGrabRangeSlider, not value)
