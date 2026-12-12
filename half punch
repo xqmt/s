@@ -1,0 +1,2042 @@
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local env = (getgenv and getgenv()) or _G
+if env.FizardHubXLoaded then
+	return
+end
+env.FizardHubXLoaded = true
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local CollectionService = game:GetService("CollectionService")
+
+local player = Players.LocalPlayer
+
+local okBlossom, Blossom = pcall(function()
+	local src = game:HttpGet("https://raw.githubusercontent.com/Ali-lov3/BlossomUiLib/main/Blossom.txt")
+	return loadstring(src)()
+end)
+
+if not okBlossom or type(Blossom) ~= "table" or type(Blossom.new) ~= "function" then
+	env.FizardHubXLoaded = nil
+	return
+end
+
+local halfPunch = ReplicatedStorage:WaitForChild("HalfPunch")
+local remotes = halfPunch:WaitForChild("Remotes")
+local hitRemote = remotes:WaitForChild("Hit")
+
+local config = nil
+local controller = nil
+pcall(function()
+	config = require(halfPunch:WaitForChild("Config"))
+end)
+pcall(function()
+	controller = require(halfPunch:WaitForChild("Controller"))
+end)
+if config then
+	pcall(setreadonly, config, false)
+end
+if controller then
+	pcall(setreadonly, controller, false)
+end
+
+local FAST_MOVE = 1e6
+local FAST_GETUP = 1e4
+local TILT_LIMIT = 0.97
+local GAIN = 12
+local MAX_SPEED = 14
+local DRAG_THRESHOLD = 10
+local ENFORCE_INTERVAL = 0.08
+
+local state = {
+	stamina = false,
+	knockout = false,
+	unbreakable = false,
+	antiRagdoll = false,
+	grabCooldown = false,
+	foreverGrab = false,
+	noInertia = false,
+	noSlowdown = false,
+	getUp = false,
+	wallJump = false,
+	killAura = false,
+	noWallSlam = false,
+	autoGuard = false,
+	airControl = false,
+	saferGrab = false,
+	antiGrab = false,
+	fly = false,
+	velocitySpeed = false,
+}
+
+local tune = {
+	killAuraDistance = 20,
+	killAuraCooldown = 0.08,
+	antiGrabCooldown = 0.02,
+	antiGrabRange = 14,
+	flySpeed = 45,
+	velocitySpeed = 32,
+}
+
+local TRACKED = {
+	"HP_InfiniteStamina",
+	"HP_NoGrabCooldown",
+	"HP_NoGrabLimit",
+	"HP_Fly",
+	"Unconscious",
+	"Consciousness",
+	"ConsciousnessCap",
+	"Tonus",
+	"UpperTonus",
+	"HeadTonus",
+	"Tonus_LeftArm",
+	"Tonus_RightArm",
+	"Tonus_LeftLeg",
+	"Tonus_RightLeg",
+	"Broken_LeftArm",
+	"Broken_RightArm",
+}
+
+local ADMIN = {
+	"HP_InfiniteStamina",
+	"HP_NoGrabCooldown",
+	"HP_NoGrabLimit",
+	"HP_Fly",
+}
+
+local saved = {}
+local moveActive = false
+local playerController = nil
+local saferActive = false
+local grabbedActive = false
+local lastKillAuraHit = 0
+local lastAntiGrabHit = 0
+local auraStrikerIndex = 1
+local antiGrabStrikerIndex = 1
+local autoGuarding = setmetatable({}, { __mode = "k" })
+local airSaved = setmetatable({}, { __mode = "k" })
+
+local function smooth(x)
+	x = math.clamp(x, 0, 1)
+	return x * x * (3 - 2 * x)
+end
+
+local function lerp(a, b, t)
+	return a + (b - a) * t
+end
+
+local function setConfig(key, value)
+	if not config then
+		return
+	end
+	if saved[key] == nil then
+		saved[key] = { value = config[key] }
+	end
+	config[key] = value
+end
+
+local function restoreConfig(key)
+	local entry = saved[key]
+	if entry and config then
+		config[key] = entry.value
+		saved[key] = nil
+	end
+end
+
+local function setNumbers(keys, value)
+	if not config then
+		return
+	end
+	for _, key in keys do
+		if type(config[key]) == "number" then
+			setConfig(key, value)
+		end
+	end
+end
+
+local function scaleConfig(key, factor)
+	if not config then
+		return
+	end
+	local base = config[key]
+	if type(base) == "number" then
+		setConfig(key, base * factor)
+	elseif type(base) == "table" then
+		local copy = {}
+		for k, v in base do
+			copy[k] = type(v) == "number" and v * factor or v
+		end
+		setConfig(key, copy)
+	end
+end
+
+local function raiseConfig(key, factor, floor)
+	if not config then
+		return
+	end
+	local base = config[key]
+	if type(base) == "number" then
+		setConfig(key, math.max(base * factor, floor))
+	end
+end
+
+local function rebuildConfig()
+	if not config then
+		return
+	end
+	for key in saved do
+		restoreConfig(key)
+	end
+	if state.noInertia and not state.fly then
+		setNumbers({ "MoveAcceleration", "BrakingDeceleration", "BigBodyMaxAcceleration" }, FAST_MOVE)
+		scaleConfig("PelvisMaxForceG", 4)
+	end
+	if state.noSlowdown and not state.fly then
+		scaleConfig("CapsuleMaxDislocation", 8)
+		raiseConfig("UprightGain", 3, 45)
+		raiseConfig("UprightMaxAngularVelocity", 4, 40)
+		scaleConfig("UprightTorque", 3)
+		setNumbers({ "MoveLean" }, 0)
+	end
+	if state.fly then
+		setConfig("FlySpeed", tune.flySpeed)
+	end
+	if state.getUp then
+		setNumbers({ "GetUpGain", "GetUpInterp" }, FAST_GETUP)
+	end
+	if state.wallJump then
+		if type(config.WallJumpCooldown) == "number" then
+			setConfig("WallJumpCooldown", 0)
+		end
+		if type(config.WallJumpWindow) == "number" then
+			setConfig("WallJumpWindow", math.max(config.WallJumpWindow, 1))
+		end
+	end
+	if state.foreverGrab then
+		if type(config.GrabBreakDistance) == "number" then
+			setConfig("GrabBreakDistance", config.GrabBreakDistance * 25)
+		end
+		if type(config.GrabBreakTime) == "number" then
+			setConfig("GrabBreakTime", config.GrabBreakTime * 25)
+		end
+		if type(config.GrabFighterMaxTime) == "number" then
+			setConfig("GrabFighterMaxTime", math.huge)
+		end
+	end
+	if state.noWallSlam then
+		setNumbers({ "BodyHitMinImpulse", "BodyHitCooldown" }, 9e9)
+	end
+	if state.autoGuard then
+		setNumbers({ "HighGuardDelay" }, 0)
+		setNumbers({ "HighGuardSwingFrom", "HighGuardSwingTo" }, 999)
+		scaleConfig("GuardForce", 2)
+		scaleConfig("GuardResponsiveness", 2)
+		scaleConfig("GuardMaxVelocity", 2)
+	end
+	if state.antiRagdoll then
+		setNumbers({ "FallAngle", "FallAngleDown" }, 1e6)
+		if type(config.GrabHeldSupport) == "table" then
+			setConfig("GrabHeldSupport", { 1, 1 })
+		end
+		scaleConfig("UprightTorque", 4)
+		raiseConfig("UprightGain", 1, 30)
+		scaleConfig("UprightMaxAngularVelocity", 3)
+	end
+end
+
+local function applyVelocitySpeed()
+	if not state.velocitySpeed or moveActive or state.fly then
+		return
+	end
+	local char = player.Character
+	if not char or not char.Parent then
+		return
+	end
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	local root = char:FindFirstChild("LowerTorso") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("HumanoidRootPart")
+	if not root or not root:IsA("BasePart") then
+		return
+	end
+
+	local moveDir = humanoid.MoveDirection
+	if moveDir.Magnitude < 0.05 and type(playerController) == "table" and type(playerController.input) == "table" then
+		local rawMove = playerController.input.move
+		if typeof(rawMove) == "Vector3" and rawMove.Magnitude > 0.05 then
+			local yaw = playerController.yaw or 0
+			moveDir = (CFrame.Angles(0, yaw, 0) * Vector3.new(rawMove.X, 0, rawMove.Z)).Unit
+		end
+	end
+
+	if moveDir.Magnitude > 0.05 then
+		local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+		if flatDir.Magnitude > 0.01 then
+			flatDir = flatDir.Unit
+			local currentVel = root.AssemblyLinearVelocity
+			local desiredVel = flatDir * tune.velocitySpeed
+			root.AssemblyLinearVelocity = Vector3.new(desiredVel.X, currentVel.Y, desiredVel.Z)
+		end
+	end
+end
+
+local function extraStep(self)
+	if type(self) ~= "table" or moveActive then
+		return
+	end
+	if state.noInertia and not state.fly and type(self.input) == "table" and type(self.parts) == "table" then
+		if self.state == "standing" and not self.airborne and (self.hanging or 0) == 0 and self.input.move.Magnitude < 0.05 then
+			for _, name in { "LowerTorso", "UpperTorso" } do
+				local part = self.parts[name]
+				if part then
+					local velocity = part.AssemblyLinearVelocity
+					part.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
+				end
+			end
+		end
+	end
+end
+
+local ragdollRig = nil
+pcall(function()
+	ragdollRig = require(halfPunch:WaitForChild("RagdollRig"))
+end)
+
+local FIGHTER_TAG = "HP_Fighter"
+if type(ragdollRig) == "table" and type(ragdollRig.Tag) == "string" then
+	FIGHTER_TAG = ragdollRig.Tag
+end
+
+local STRIKE_PARTS = { "LeftHand", "RightHand", "LeftLowerArm", "RightLowerArm", "LeftFoot", "RightFoot" }
+local AURA_STRIKER_CANDIDATES = { "RightHand", "LeftHand", "RightLowerLeg", "LeftLowerLeg", "UpperTorso", "HumanoidRootPart" }
+local LIMB_STRIKER_CANDIDATES = { "RightHand", "LeftHand", "RightFoot", "LeftFoot", "RightLowerArm", "LeftLowerArm", "RightLowerLeg", "LeftLowerLeg", "UpperTorso", "HumanoidRootPart" }
+local BOTH_ARMS_PARTS = {
+	"LeftHand", "RightHand",
+	"LeftLowerArm", "RightLowerArm",
+	"LeftUpperArm", "RightUpperArm",
+}
+local BOTH_LEGS_PARTS = {
+	"LeftFoot", "RightFoot",
+	"LeftLowerLeg", "RightLowerLeg",
+	"LeftUpperLeg", "RightUpperLeg",
+}
+local BOTH_ARMS_AND_LEGS_PARTS = {
+	"LeftHand", "RightHand",
+	"LeftLowerArm", "RightLowerArm",
+	"LeftUpperArm", "RightUpperArm",
+	"LeftFoot", "RightFoot",
+	"LeftLowerLeg", "RightLowerLeg",
+	"LeftUpperLeg", "RightUpperLeg",
+}
+local GUARD_RANGE = 7.5
+
+local function collectFighters(myChar, maxDist)
+	local list = {}
+	local seen = {}
+	local rootSelf = myChar and (myChar:FindFirstChild("UpperTorso") or myChar:FindFirstChild("LowerTorso") or myChar:FindFirstChild("HumanoidRootPart"))
+	local function tryAdd(model)
+		if not model or seen[model] or model == myChar then
+			return
+		end
+		seen[model] = true
+		if not model:GetAttribute("HP_Ready") or model:FindFirstChildOfClass("ForceField") then
+			return
+		end
+		local humanoid = model:FindFirstChildOfClass("Humanoid")
+		if not humanoid or humanoid.Health <= 0 then
+			return
+		end
+		local root = model:FindFirstChild("Head") or model:FindFirstChild("UpperTorso") or model:FindFirstChild("LowerTorso")
+		if not root then
+			return
+		end
+		local dist = rootSelf and (root.Position - rootSelf.Position).Magnitude or 0
+		if maxDist and dist > maxDist then
+			return
+		end
+		table.insert(list, {
+			model = model,
+			root = root,
+			dist = dist,
+			unconscious = model:GetAttribute("Unconscious") == true,
+		})
+	end
+	for _, model in CollectionService:GetTagged(FIGHTER_TAG) do
+		tryAdd(model)
+	end
+	for _, plr in Players:GetPlayers() do
+		if plr ~= player and plr.Character then
+			tryAdd(plr.Character)
+		end
+	end
+	return list
+end
+
+local function getStrikerPart(myChar, candidates, indexRef)
+	if not myChar then
+		return nil
+	end
+	local available = {}
+	for _, name in candidates do
+		local part = myChar:FindFirstChild(name)
+		if part and part:IsA("BasePart") then
+			table.insert(available, part)
+		end
+	end
+	if #available == 0 then
+		return nil
+	end
+	local chosen = available[((indexRef.value - 1) % #available) + 1]
+	indexRef.value += 1
+	return chosen
+end
+
+local auraIndexBox = { value = auraStrikerIndex }
+local antiGrabIndexBox = { value = antiGrabStrikerIndex }
+
+local function fireHitRemote(strikerPart, targetPart)
+	if not hitRemote or not strikerPart or not targetPart then
+		return false
+	end
+	local pos = targetPart.Position
+	local ok = pcall(function()
+		hitRemote:FireServer(
+			strikerPart,
+			targetPart,
+			vector.create(pos.X, pos.Y, pos.Z)
+		)
+	end)
+	return ok
+end
+
+local function stepKillAura(myChar, now)
+	if not state.killAura or not hitRemote then
+		return
+	end
+	if now - lastKillAuraHit < tune.killAuraCooldown then
+		return
+	end
+	if not myChar or not myChar.Parent then
+		return
+	end
+	local myHumanoid = myChar:FindFirstChildOfClass("Humanoid")
+	if not myHumanoid or myHumanoid.Health <= 0 then
+		return
+	end
+	local strikerPart = getStrikerPart(myChar, AURA_STRIKER_CANDIDATES, auraIndexBox)
+	if not strikerPart then
+		return
+	end
+
+	local targets = collectFighters(myChar, tune.killAuraDistance)
+	if #targets == 0 then
+		return
+	end
+
+	table.sort(targets, function(a, b)
+		if a.unconscious ~= b.unconscious then
+			return not a.unconscious
+		end
+		return a.dist < b.dist
+	end)
+
+	local fired = false
+	for _, entry in targets do
+		local targetPart = entry.model:FindFirstChild("Head") or entry.root
+		if targetPart and targetPart:IsA("BasePart") and fireHitRemote(strikerPart, targetPart) then
+			fired = true
+		end
+	end
+
+	if fired then
+		lastKillAuraHit = now
+	end
+end
+
+local function touchesChar(root, myChar)
+	local function check(obj)
+		for _, prop in { "Attachment0", "Attachment1", "Part0", "Part1" } do
+			local ok, value = pcall(function()
+				return obj[prop]
+			end)
+			if ok and typeof(value) == "Instance" and value:IsDescendantOf(myChar) then
+				return true
+			end
+		end
+		return false
+	end
+	if check(root) then
+		return true
+	end
+	for _, obj in root:GetChildren() do
+		if check(obj) then
+			return true
+		end
+	end
+	return false
+end
+
+local function getGrabbingSides(model, myChar, myTorso)
+	local sides = {}
+	local nearLimit = tune.antiGrabRange
+	for _, side in { "Left", "Right" } do
+		local hand = model:FindFirstChild(side .. "Hand")
+		if hand and hand:IsA("BasePart") then
+			local distToTorso = myTorso and (hand.Position - myTorso.Position).Magnitude or 999
+			local distToChar = 999
+			local pivotPart = myChar and (myChar:FindFirstChild("HumanoidRootPart") or myChar:FindFirstChild("UpperTorso"))
+			if pivotPart and pivotPart:IsA("BasePart") then
+				distToChar = (hand.Position - pivotPart.Position).Magnitude
+			end
+			if math.min(distToTorso, distToChar) <= nearLimit then
+				for _, child in hand:GetChildren() do
+					if child:FindFirstChild("Lift") or child:IsA("Constraint") or child:IsA("WeldConstraint") then
+						if touchesChar(child, myChar) or math.min(distToTorso, distToChar) <= nearLimit * 0.85 then
+							sides[side] = true
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	return sides
+end
+
+local function isCharacterBeingGrabbed(myChar, ctrl)
+	if type(ctrl) == "table" and type(ctrl.grabbedBy) == "table" and next(ctrl.grabbedBy) ~= nil then
+		return true
+	end
+	if myChar and (myChar:GetAttribute("Grabbed") == true or myChar:GetAttribute("IsGrabbed") == true) then
+		return true
+	end
+	return false
+end
+
+local function hitLimbsSimultaneously(myChar, targetModel, partNames)
+	local firedAny = false
+	for _, partName in partNames do
+		local limbPart = targetModel:FindFirstChild(partName)
+		local strikerPart = getStrikerPart(myChar, LIMB_STRIKER_CANDIDATES, antiGrabIndexBox)
+		if limbPart and limbPart:IsA("BasePart") and strikerPart then
+			if fireHitRemote(strikerPart, limbPart) then
+				firedAny = true
+			end
+		end
+	end
+	return firedAny
+end
+
+local function stepAntiGrab(myChar, ctrl, now)
+	grabbedActive = false
+	if not state.antiGrab or not hitRemote then
+		return
+	end
+	if now - lastAntiGrabHit < tune.antiGrabCooldown then
+		return
+	end
+	if not myChar or not myChar.Parent then
+		return
+	end
+	local myHumanoid = myChar:FindFirstChildOfClass("Humanoid")
+	if not myHumanoid or myHumanoid.Health <= 0 then
+		return
+	end
+
+	local myTorso = (type(ctrl) == "table" and type(ctrl.parts) == "table" and ctrl.parts.UpperTorso)
+		or myChar:FindFirstChild("UpperTorso")
+		or myChar:FindFirstChild("HumanoidRootPart")
+	if not myTorso then
+		return
+	end
+
+	local beingGrabbedFlag = isCharacterBeingGrabbed(myChar, ctrl)
+	local firedAny = false
+
+	for _, entry in collectFighters(myChar, tune.antiGrabRange + 4) do
+		local model = entry.model
+		local sides = getGrabbingSides(model, myChar, myTorso)
+		local hasGrippingSide = sides.Left or sides.Right
+
+		if hasGrippingSide or (beingGrabbedFlag and entry.dist <= tune.antiGrabRange) then
+			grabbedActive = true
+			if hitLimbsSimultaneously(myChar, model, BOTH_ARMS_AND_LEGS_PARTS) then
+				firedAny = true
+			end
+		end
+	end
+
+	if firedAny then
+		lastAntiGrabHit = now
+	end
+end
+
+local function hasIncomingStrike(myChar, myHead)
+	local seen = {}
+	local function check(model)
+		if not model or seen[model] or model == myChar then
+			return false
+		end
+		seen[model] = true
+		if not model:GetAttribute("HP_Ready") or model:GetAttribute("Unconscious") == true then
+			return false
+		end
+		local humanoid = model:FindFirstChildOfClass("Humanoid")
+		if not humanoid or humanoid.Health <= 0 then
+			return false
+		end
+		local torso = model:FindFirstChild("UpperTorso")
+		if not torso or (torso.Position - myHead.Position).Magnitude > GUARD_RANGE + 3 then
+			return false
+		end
+		for _, name in STRIKE_PARTS do
+			local limb = model:FindFirstChild(name)
+			if limb and limb:IsA("BasePart") then
+				local toHead = myHead.Position - limb.Position
+				local distance = toHead.Magnitude
+				local velocity = limb.AssemblyLinearVelocity
+				if distance <= GUARD_RANGE and distance > 0.01 and velocity.Magnitude >= 8 and velocity:Dot(toHead.Unit) > 4 then
+					return true
+				end
+			end
+		end
+		return false
+	end
+	for _, model in CollectionService:GetTagged(FIGHTER_TAG) do
+		if check(model) then
+			return true
+		end
+	end
+	for _, plr in Players:GetPlayers() do
+		if plr ~= player and plr.Character and check(plr.Character) then
+			return true
+		end
+	end
+	return false
+end
+
+local function guardStep(self)
+	if type(self) ~= "table" or self.char ~= player.Character or type(self.input) ~= "table" then
+		return
+	end
+	if not state.autoGuard then
+		if autoGuarding[self] then
+			self.input.guardLeft = false
+			self.input.guardRight = false
+			autoGuarding[self] = nil
+		end
+		return
+	end
+	if self.destroyed or self.state == "dead" or self.driving or self.char:GetAttribute("Unconscious") == true then
+		return
+	end
+	local head = type(self.parts) == "table" and self.parts.Head
+	local grabbing = type(self.grab) == "table" and (self.grab.Left or self.grab.Right)
+	if head and not grabbing and hasIncomingStrike(self.char, head) then
+		self.input.guardLeft = true
+		self.input.guardRight = true
+		self.highGuard = 1
+		self.guardStrike = 0
+		autoGuarding[self] = true
+	elseif autoGuarding[self] then
+		self.input.guardLeft = false
+		self.input.guardRight = false
+		autoGuarding[self] = nil
+	end
+end
+
+local function airStep(self)
+	if type(self) ~= "table" or self.char ~= player.Character or type(self.opts) ~= "table" then
+		return
+	end
+	local opts = self.opts
+	if state.airControl then
+		if airSaved[opts] == nil then
+			airSaved[opts] = { value = opts.airControl }
+		end
+		if opts.airControl ~= true then
+			if table.isfrozen(opts) then
+				pcall(setreadonly, opts, false)
+			end
+			opts.airControl = true
+		end
+	else
+		local entry = airSaved[opts]
+		if entry then
+			airSaved[opts] = nil
+			opts.airControl = entry.value
+		end
+	end
+end
+
+if controller and type(controller.receiveHit) == "function" then
+	local originalReceive = controller.receiveHit
+	controller.receiveHit = function(self, part, impulse, getUp, balance, velocity, localPosition)
+		if state.antiRagdoll then
+			return originalReceive(self, part, impulse, 0, 0, velocity, localPosition)
+		end
+		return originalReceive(self, part, impulse, getUp, balance, velocity, localPosition)
+	end
+end
+
+if controller and type(controller._detectBodyHits) == "function" then
+	local originalDetect = controller._detectBodyHits
+	controller._detectBodyHits = function(self, ...)
+		if state.noWallSlam and type(self) == "table" and self.char == player.Character then
+			return
+		end
+		return originalDetect(self, ...)
+	end
+end
+
+if controller and type(controller.step) == "function" then
+	local originalStep = controller.step
+	controller.step = function(self, ...)
+		if type(self) == "table" and self.char == player.Character then
+			playerController = self
+			local grab = type(self.grab) == "table" and self.grab
+			saferActive = state.saferGrab and grab and (grab.Left or grab.Right) and true or false
+		end
+		if not moveActive then
+			pcall(airStep, self)
+			pcall(guardStep, self)
+		end
+		originalStep(self, ...)
+		pcall(extraStep, self)
+	end
+end
+
+local function desired(name)
+	if name == "HP_InfiniteStamina" then
+		return state.stamina and true or nil
+	end
+	if name == "HP_NoGrabCooldown" or name == "HP_NoGrabLimit" then
+		return (state.grabCooldown or state.foreverGrab) and true or nil
+	end
+	if name == "HP_Fly" then
+		return state.fly and true or nil
+	end
+	if state.knockout then
+		if name == "Unconscious" then
+			return false
+		end
+		if name == "Consciousness" or name == "Tonus" then
+			return 100
+		end
+	end
+	if state.antiRagdoll then
+		if name == "Consciousness" or name == "ConsciousnessCap" or name == "Tonus" then
+			return 100
+		end
+		if name == "UpperTonus" or name == "HeadTonus" or name:find("^Tonus_") then
+			return 1
+		end
+	end
+	if state.unbreakable then
+		if name:find("^Broken_") or name == "NeckBroken" then
+			return false
+		end
+		if name:find("^Health_") or name == "HeadHealth" or name == "UpperHealth" or name == "LowerHealth" then
+			return 100
+		end
+		if name == "Tonus" then
+			return 100
+		end
+		if name == "UpperTonus" or name == "HeadTonus" or name:find("^Tonus_") then
+			return 1
+		end
+		if name == "Pain" or name == "DamageTaken" then
+			return 0
+		end
+	end
+	if state.foreverGrab then
+		if name == "Broken_LeftArm" or name == "Broken_RightArm" then
+			return false
+		end
+		if name == "Tonus" then
+			return 100
+		end
+	end
+	return nil
+end
+
+local current = nil
+local connection = nil
+local lastEnforce = 0
+
+local function enforce(char)
+	if not char or not char.Parent then
+		return
+	end
+	for _, name in TRACKED do
+		local want = desired(name)
+		if want ~= nil and char:GetAttribute(name) ~= want then
+			char:SetAttribute(name, want)
+		end
+	end
+	if state.unbreakable then
+		for name, value in char:GetAttributes() do
+			local want = desired(name)
+			if want ~= nil and value ~= want then
+				char:SetAttribute(name, want)
+			end
+		end
+	end
+end
+
+local function releaseAdmin()
+	local char = current
+	if not char or not char.Parent then
+		return
+	end
+	for _, name in ADMIN do
+		if desired(name) == nil and char:GetAttribute(name) ~= nil then
+			char:SetAttribute(name, nil)
+		end
+	end
+end
+
+local function refresh()
+	enforce(current)
+	releaseAdmin()
+end
+
+local function watch(char)
+	if connection then
+		connection:Disconnect()
+	end
+	current = char
+	enforce(char)
+	connection = char.AttributeChanged:Connect(function(name)
+		local want = desired(name)
+		if want ~= nil and char:GetAttribute(name) ~= want then
+			char:SetAttribute(name, want)
+		end
+	end)
+end
+
+local function correct(part)
+	local up = part.CFrame.UpVector
+	if up.Y >= TILT_LIMIT then
+		return
+	end
+	local axis = up:Cross(Vector3.yAxis)
+	if axis.Magnitude < 0.001 then
+		axis = part.CFrame.RightVector
+	end
+	local angle = math.acos(math.clamp(up.Y, -1, 1))
+	part.AssemblyAngularVelocity = axis.Unit * math.min(angle * GAIN, MAX_SPEED)
+end
+
+RunService.PreSimulation:Connect(function()
+	if not state.antiRagdoll or moveActive then
+		return
+	end
+	local char = current
+	if not char or not char.Parent then
+		return
+	end
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	for _, name in { "LowerTorso", "UpperTorso" } do
+		local part = char:FindFirstChild(name)
+		if part and part:IsA("BasePart") then
+			correct(part)
+		end
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	if now - lastEnforce >= ENFORCE_INTERVAL then
+		lastEnforce = now
+		enforce(current)
+	end
+	applyVelocitySpeed()
+
+	local myChar = player.Character
+	stepKillAura(myChar, now)
+	stepAntiGrab(myChar, playerController, now)
+end)
+
+player.CharacterAdded:Connect(watch)
+
+if player.Character then
+	watch(player.Character)
+end
+
+if hookmetamethod and getnamecallmethod then
+	pcall(function()
+		local bodyHitRemote = remotes:WaitForChild("BodyHit", 10)
+		local wrap = newcclosure or function(f)
+			return f
+		end
+		local old
+		old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+			local method = getnamecallmethod()
+			if method == "FireServer" and state.unbreakable and self == bodyHitRemote then
+				return
+			end
+			return old(self, ...)
+		end))
+	end)
+end
+
+local suspended = nil
+
+local function suspendMoveStates()
+	if suspended then
+		return
+	end
+	suspended = {
+		antiRagdoll = state.antiRagdoll,
+		noSlowdown = state.noSlowdown,
+	}
+	if suspended.antiRagdoll or suspended.noSlowdown then
+		state.antiRagdoll = false
+		state.noSlowdown = false
+		rebuildConfig()
+		refresh()
+	end
+end
+
+local function resumeMoveStates()
+	local previous = suspended
+	if not previous then
+		return
+	end
+	suspended = nil
+	if previous.antiRagdoll or previous.noSlowdown then
+		state.antiRagdoll = previous.antiRagdoll
+		state.noSlowdown = previous.noSlowdown
+		rebuildConfig()
+		refresh()
+	end
+end
+
+local function legPose(self, side, pitch, knee, roll, torqueMult)
+	local hip = self.drives[side .. "Hip"]
+	local kneeDrive = self.drives[side .. "Knee"]
+	local ankle = self.drives[side .. "Ankle"]
+	if hip then
+		hip.att.CFrame = hip.base * CFrame.Angles(pitch, 0, roll)
+		hip.ao.MaxTorque = hip.torque * torqueMult
+	end
+	if kneeDrive then
+		kneeDrive.att.CFrame = kneeDrive.base * CFrame.Angles(knee, 0, 0)
+		kneeDrive.ao.MaxTorque = kneeDrive.torque * torqueMult
+	end
+	if ankle then
+		ankle.att.CFrame = ankle.base
+		ankle.ao.MaxTorque = ankle.torque * torqueMult
+	end
+end
+
+local function leanUpright(self, yaw, pitch)
+	local torso = self.parts.LowerTorso
+	local target = CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0)
+	local axis, angle = (target * torso.CFrame.Rotation:Inverse()):ToAxisAngle()
+	if angle > math.pi then
+		angle -= 2 * math.pi
+	end
+	local gain = config and config.UprightGain or 20
+	local limit = config and config.UprightMaxAngularVelocity or 20
+	self.upright.AngularVelocity = axis * math.clamp(angle * gain, -limit, limit)
+end
+
+local function runSpinKick()
+	if moveActive or not controller or type(controller.step) ~= "function" then
+		return
+	end
+	moveActive = true
+	suspendMoveStates()
+
+	local TURNS = 1
+	local DURATION = 0.6
+	local JUMP_SCALE = 0.9
+	local SPIN_DIRECTION = 1
+	local KICK_SIDE = "Right"
+	local SPREAD = 1.25
+	local SPREAD_SIGN = 1
+	local KICK_PITCH = 0.6
+	local OTHER_PITCH = 0.2
+	local HIP_TORQUE = 3
+	local RAMP = 0.1
+	local LAND_MAX = 1.5
+	local LAND_GAIN = 14
+	local LAND_SPEED = 16
+
+	local originalStep = controller.step
+	local wrapper = nil
+	local started = false
+	local finished = false
+	local snapped = false
+	local startTime = 0
+	local omega = 2 * math.pi * TURNS / DURATION * SPIN_DIRECTION
+
+	local function finish(self)
+		if finished then
+			return
+		end
+		finished = true
+		if type(self) == "table" and type(self.bodyParts) == "table" then
+			for _, part in self.bodyParts do
+				part.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+		if controller.step == wrapper then
+			pcall(function()
+				controller.step = originalStep
+			end)
+		end
+		moveActive = false
+		resumeMoveStates()
+	end
+
+	local function begin(self)
+		local char = self.char
+		if self.state ~= "standing" or self.fallen or (self.hanging or 0) > 0 then
+			return false
+		end
+		local cost = config and type(config.KickCost) == "number" and config.KickCost or 0
+		if self.stamina < cost then
+			return false
+		end
+		pcall(self._spend, self, cost)
+		local jumpVelocity = config and type(config.JumpVelocity) == "number" and config.JumpVelocity or 20
+		local upgrade = (tonumber(char:GetAttribute("HP_UpgradeJump")) or 1) * (tonumber(char:GetAttribute("HP_JumpMult")) or 1)
+		local lift = Vector3.new(0, jumpVelocity * upgrade * JUMP_SCALE, 0)
+		for _, part in self.bodyParts do
+			part.AssemblyLinearVelocity = part.AssemblyLinearVelocity + lift
+		end
+		startTime = os.clock()
+		self.kickSide = KICK_SIDE
+		self.kickStart = startTime
+		self.airborneUntil = startTime + DURATION
+		return true
+	end
+
+	local function spin(self)
+		local total = 0
+		local center = Vector3.zero
+		local velocity = Vector3.zero
+		for _, part in self.bodyParts do
+			local mass = part.Mass
+			total += mass
+			center += part.Position * mass
+			velocity += part.AssemblyLinearVelocity * mass
+		end
+		if total <= 0 then
+			return
+		end
+		center /= total
+		velocity /= total
+		local angular = Vector3.new(0, omega, 0)
+		for _, part in self.bodyParts do
+			part.AssemblyLinearVelocity = velocity + angular:Cross(part.Position - center)
+			part.AssemblyAngularVelocity = angular
+		end
+	end
+
+	local function spreadLegs(self, elapsed)
+		local blend = math.clamp(elapsed / RAMP, 0, 1)
+		local tail = math.clamp((DURATION - elapsed) / RAMP, 0, 1)
+		blend = math.min(blend, tail)
+		for _, side in { "Left", "Right" } do
+			local sign = side == "Left" and -1 or 1
+			local pitch = side == KICK_SIDE and KICK_PITCH or OTHER_PITCH
+			local hip = self.drives[side .. "Hip"]
+			local knee = self.drives[side .. "Knee"]
+			local ankle = self.drives[side .. "Ankle"]
+			if hip then
+				hip.att.CFrame = hip.base * CFrame.Angles(pitch * blend, 0, sign * SPREAD_SIGN * SPREAD * blend)
+				hip.ao.MaxTorque = hip.torque * HIP_TORQUE
+			end
+			if knee then
+				knee.att.CFrame = knee.base
+				knee.ao.MaxTorque = knee.torque * HIP_TORQUE
+			end
+			if ankle then
+				ankle.att.CFrame = ankle.base
+			end
+		end
+	end
+
+	local function uprightPart(part)
+		local up = part.CFrame.UpVector
+		if up.Y >= 0.985 then
+			part.AssemblyAngularVelocity = Vector3.zero
+			return
+		end
+		local axis = up:Cross(Vector3.yAxis)
+		if axis.Magnitude < 0.001 then
+			axis = part.CFrame.RightVector
+		end
+		local angle = math.acos(math.clamp(up.Y, -1, 1))
+		part.AssemblyAngularVelocity = axis.Unit * math.min(angle * LAND_GAIN, LAND_SPEED)
+	end
+
+	local function snapUpright(self)
+		local torso = self.parts.LowerTorso
+		if not torso or torso.CFrame.UpVector.Y > 0.9 then
+			return
+		end
+		local look = torso.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude < 0.01 then
+			local right = torso.CFrame.RightVector
+			flat = Vector3.new(-right.Z, 0, right.X)
+		end
+		local target = CFrame.lookAt(torso.Position, torso.Position + flat.Unit)
+		local delta = target * torso.CFrame:Inverse()
+		self.char:PivotTo(delta * self.char:GetPivot())
+		for _, part in self.bodyParts do
+			part.AssemblyAngularVelocity = Vector3.zero
+		end
+	end
+
+	local function land(self)
+		if not snapped then
+			snapped = true
+			pcall(snapUpright, self)
+		end
+		for _, name in { "LowerTorso", "UpperTorso" } do
+			local part = self.parts[name]
+			if part then
+				uprightPart(part)
+			end
+		end
+	end
+
+	wrapper = function(self, ...)
+		originalStep(self, ...)
+		if finished or type(self) ~= "table" or self.char ~= player.Character then
+			return
+		end
+		if not started then
+			started = true
+			if not begin(self) then
+				finish(self)
+				return
+			end
+		end
+		local elapsed = os.clock() - startTime
+		if elapsed < DURATION then
+			pcall(spin, self)
+			pcall(spreadLegs, self, elapsed)
+			return
+		end
+		if self.state == "dead" or elapsed > DURATION + LAND_MAX then
+			finish(self)
+			return
+		end
+		pcall(land, self)
+		if not self.airborne and elapsed > DURATION + 0.15 then
+			finish(self)
+		end
+	end
+
+	controller.step = wrapper
+
+	task.delay(DURATION + LAND_MAX + 1, function()
+		finish(nil)
+	end)
+end
+
+local function runDropkick()
+	if moveActive or not controller or type(controller.step) ~= "function" then
+		return
+	end
+	moveActive = true
+	suspendMoveStates()
+
+	local DASH = 25
+	local LIFT_SCALE = 0.9
+	local FLIGHT = 0.6
+	local TILT_MAX = 1.25
+	local TILT_TIME = 0.25
+	local LEG_PITCH = 0.3
+	local LEG_ROLL = 0.06
+	local TORQUE_MULT = 3
+
+	local originalStep = controller.step
+	local wrapper = nil
+	local started = false
+	local finished = false
+	local startTime = 0
+	local baseYaw = 0
+	local rightVector = Vector3.xAxis
+
+	local function finish()
+		if finished then
+			return
+		end
+		finished = true
+		if controller.step == wrapper then
+			pcall(function()
+				controller.step = originalStep
+			end)
+		end
+		moveActive = false
+		resumeMoveStates()
+	end
+
+	local function rotate(self, omega)
+		local total = 0
+		local center = Vector3.zero
+		local velocity = Vector3.zero
+		for _, part in self.bodyParts do
+			local mass = part.Mass
+			total += mass
+			center += part.Position * mass
+			velocity += part.AssemblyLinearVelocity * mass
+		end
+		if total <= 0 then
+			return
+		end
+		center /= total
+		velocity /= total
+		for _, part in self.bodyParts do
+			part.AssemblyLinearVelocity = velocity + omega:Cross(part.Position - center)
+			part.AssemblyAngularVelocity = omega
+		end
+	end
+
+	local function begin(self)
+		if self.state ~= "standing" or self.fallen or (self.hanging or 0) > 0 then
+			return false
+		end
+		local cost = config and type(config.KickCost) == "number" and config.KickCost or 0
+		if self.stamina < cost then
+			return false
+		end
+		pcall(self._spend, self, cost)
+		local char = self.char
+		baseYaw = self.yaw
+		local frame = CFrame.Angles(0, baseYaw, 0)
+		rightVector = frame.RightVector
+		local jumpVelocity = config and type(config.JumpVelocity) == "number" and config.JumpVelocity or 20
+		local upgrade = (tonumber(char:GetAttribute("HP_UpgradeJump")) or 1) * (tonumber(char:GetAttribute("HP_JumpMult")) or 1)
+		local launch = frame.LookVector * DASH + Vector3.new(0, jumpVelocity * upgrade * LIFT_SCALE, 0)
+		for _, part in self.bodyParts do
+			part.AssemblyLinearVelocity = part.AssemblyLinearVelocity + launch
+		end
+		startTime = os.clock()
+		self.airborneUntil = startTime + FLIGHT
+		return true
+	end
+
+	wrapper = function(self, ...)
+		if finished or type(self) ~= "table" or self.char ~= player.Character or type(self.input) ~= "table" then
+			return originalStep(self, ...)
+		end
+		if not started then
+			started = true
+			if not begin(self) then
+				finish()
+				return originalStep(self, ...)
+			end
+		end
+		local elapsed = os.clock() - startTime
+		if elapsed >= FLIGHT or self.state == "dead" then
+			finish()
+			return originalStep(self, ...)
+		end
+		self.input.move = Vector3.zero
+		self.input.yaw = baseYaw
+		self.input.jump = false
+		self.input.kick = false
+		self.airborneUntil = startTime + FLIGHT
+		originalStep(self, ...)
+		local torso = self.parts.LowerTorso
+		local tilt = math.acos(math.clamp(torso.CFrame.UpVector.Y, -1, 1))
+		local speed = tilt < TILT_MAX and TILT_MAX / TILT_TIME or 0
+		rotate(self, rightVector * speed)
+		legPose(self, "Left", LEG_PITCH, -0.05, -LEG_ROLL, TORQUE_MULT)
+		legPose(self, "Right", LEG_PITCH, -0.05, LEG_ROLL, TORQUE_MULT)
+	end
+
+	controller.step = wrapper
+
+	task.delay(FLIGHT + 1, finish)
+end
+
+local function runHeadbutt()
+	if moveActive or not controller or type(controller.step) ~= "function" then
+		return
+	end
+	moveActive = true
+	suspendMoveStates()
+
+	local WIND_TIME = 0.18
+	local STRIKE_TIME = 0.12
+	local HOLD_TIME = 0.1
+	local RECOVER_TIME = 0.25
+	local WIND_LEAN = 0.45
+	local STRIKE_LEAN = 0.7
+	local NECK_WIND = 0.5
+	local NECK_STRIKE = 0.8
+	local HEAD_SPEED = 42
+	local LUNGE = 9
+	local TORQUE_MULT = 3
+
+	local originalStep = controller.step
+	local wrapper = nil
+	local started = false
+	local finished = false
+	local lunged = false
+	local startTime = 0
+	local baseYaw = 0
+	local savedKeys = {}
+	local limitSaved = {}
+	local t1 = WIND_TIME
+	local t2 = t1 + STRIKE_TIME
+	local t3 = t2 + HOLD_TIME
+	local total = t3 + RECOVER_TIME
+	local peakSpeed = (WIND_LEAN + STRIKE_LEAN) / STRIKE_TIME * 1.5
+
+	local function restore()
+		if config then
+			for key, value in savedKeys do
+				config[key] = value
+			end
+		end
+		table.clear(savedKeys)
+		for socket, data in limitSaved do
+			if socket.Parent then
+				socket.UpperAngle = data[1]
+				socket.LimitsEnabled = data[2]
+			end
+		end
+		table.clear(limitSaved)
+	end
+
+	local function raise(key, factor, floor)
+		if not config then
+			return
+		end
+		local value = config[key]
+		if type(value) == "number" then
+			savedKeys[key] = value
+			config[key] = math.max(value * factor, floor)
+		end
+	end
+
+	local function loosen(self)
+		for _, pair in { { "Head", "Neck" }, { "UpperTorso", "Waist" } } do
+			local part = self.parts[pair[1]]
+			local socket = part and part:FindFirstChild(pair[2] .. "BallSocket")
+			if socket and socket:IsA("BallSocketConstraint") then
+				limitSaved[socket] = { socket.UpperAngle, socket.LimitsEnabled }
+				socket.LimitsEnabled = true
+				socket.UpperAngle = 175
+			end
+		end
+	end
+
+	local function finish()
+		if finished then
+			return
+		end
+		finished = true
+		restore()
+		if controller.step == wrapper then
+			pcall(function()
+				controller.step = originalStep
+			end)
+		end
+		moveActive = false
+		resumeMoveStates()
+	end
+
+	local function phase(elapsed)
+		if elapsed < t1 then
+			local p = smooth(elapsed / t1)
+			return WIND_LEAN * p, NECK_WIND * p, false
+		elseif elapsed < t2 then
+			local p = smooth((elapsed - t1) / STRIKE_TIME)
+			return lerp(WIND_LEAN, -STRIKE_LEAN, p), lerp(NECK_WIND, -NECK_STRIKE, p), true
+		elseif elapsed < t3 then
+			return -STRIKE_LEAN, -NECK_STRIKE, elapsed < t2 + HOLD_TIME * 0.5
+		end
+		local p = smooth((elapsed - t3) / RECOVER_TIME)
+		return lerp(-STRIKE_LEAN, 0, p), lerp(-NECK_STRIKE, 0, p), false
+	end
+
+	local function begin(self)
+		if self.state ~= "standing" or self.fallen or self.airborne or (self.hanging or 0) > 0 then
+			return false
+		end
+		local cost = config and type(config.KickCost) == "number" and config.KickCost or 0
+		if self.stamina < cost then
+			return false
+		end
+		pcall(self._spend, self, cost)
+		baseYaw = self.input.yaw
+		startTime = os.clock()
+		raise("UprightGain", 4, 60)
+		raise("UprightMaxAngularVelocity", 6, peakSpeed * 1.5)
+		raise("UprightTorque", 4, 0)
+		raise("FallAngle", 1, 85)
+		raise("FallAngleDown", 1, 85)
+		loosen(self)
+		return true
+	end
+
+	wrapper = function(self, ...)
+		if finished or type(self) ~= "table" or self.char ~= player.Character or type(self.input) ~= "table" then
+			return originalStep(self, ...)
+		end
+		if not started then
+			started = true
+			if not begin(self) then
+				finish()
+				return originalStep(self, ...)
+			end
+		end
+		local elapsed = os.clock() - startTime
+		if elapsed >= total then
+			finish()
+			return originalStep(self, ...)
+		end
+		local forward = CFrame.Angles(0, baseYaw, 0).LookVector
+		self.input.yaw = baseYaw
+		self.input.move = Vector3.zero
+		self.input.jump = false
+		self.input.kick = false
+		originalStep(self, ...)
+		if self.state == "dead" then
+			finish()
+			return
+		end
+		local lean, neckPitch, striking = phase(elapsed)
+		leanUpright(self, baseYaw, lean)
+		self.chest.MaxAxesForce = Vector3.zero
+		local waist = self.drives.Waist
+		if waist then
+			waist.att.CFrame = waist.base * CFrame.Angles(lean * 0.6, 0, 0)
+			waist.ao.MaxTorque = waist.torque * TORQUE_MULT
+		end
+		local neck = self.drives.Neck
+		if neck then
+			neck.att.CFrame = neck.base * CFrame.Angles(neckPitch, 0, 0)
+			neck.ao.MaxTorque = neck.torque * TORQUE_MULT
+		end
+		if elapsed >= t1 and not lunged then
+			lunged = true
+			for _, part in self.bodyParts do
+				part.AssemblyLinearVelocity = part.AssemblyLinearVelocity + forward * LUNGE
+			end
+		end
+		if striking then
+			local head = self.parts.Head
+			local push = forward * HEAD_SPEED
+			head.AssemblyLinearVelocity = push
+			self.lastVel.Head = push
+		end
+	end
+
+	controller.step = wrapper
+
+	task.delay(total + 1, finish)
+end
+
+local MOVES = {
+	{ name = "Spin Kick", run = runSpinKick },
+	{ name = "Dropkick", run = runDropkick },
+	{ name = "Headbutt", run = runHeadbutt },
+}
+
+local shortcutGui = Instance.new("ScreenGui")
+shortcutGui.Name = "FizardHubXShortcuts"
+shortcutGui.ResetOnSpawn = false
+shortcutGui.IgnoreGuiInset = true
+shortcutGui.DisplayOrder = 999
+shortcutGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function()
+	shortcutGui.Parent = CoreGui
+end)
+if not shortcutGui.Parent then
+	pcall(function()
+		shortcutGui.Parent = (gethui and gethui()) or player:WaitForChild("PlayerGui")
+	end)
+end
+
+local strokeGradients = {}
+local function attachAnimatedStroke(button)
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1.6
+	stroke.Transparency = 0.12
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.LineJoinMode = Enum.LineJoinMode.Round
+	stroke.Color = Color3.fromHex("#FFFFFF")
+	stroke.Parent = button
+
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0.00, Color3.fromHex("#FDE2E4")),
+		ColorSequenceKeypoint.new(0.35, Color3.fromHex("#E8B4B8")),
+		ColorSequenceKeypoint.new(0.70, Color3.fromHex("#8CB0FF")),
+		ColorSequenceKeypoint.new(1.00, Color3.fromHex("#F8F9FA")),
+	})
+	grad.Rotation = 0
+	grad.Parent = stroke
+
+	table.insert(strokeGradients, grad)
+	return stroke, grad
+end
+
+task.spawn(function()
+	local angle = 0
+	while shortcutGui.Parent do
+		angle = (angle + 1.8) % 360
+		for _, grad in strokeGradients do
+			if grad.Parent then
+				grad.Rotation = angle
+			end
+		end
+		RunService.RenderStepped:Wait()
+	end
+end)
+
+local function createShortcut(name, action, index)
+	local button = Instance.new("TextButton")
+	button.Name = name
+	button.Size = UDim2.fromOffset(132, 48)
+	button.Position = UDim2.fromOffset(70, 130 + (index - 1) * 58)
+	button.BackgroundColor3 = Color3.fromHex("#111216")
+	button.BackgroundTransparency = 0.08
+	button.BorderSizePixel = 0
+	button.AutoButtonColor = false
+	button.Selectable = false
+	button.Text = ""
+	button.ZIndex = 10
+	button.Visible = false
+	button.Parent = shortcutGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = button
+
+	local innerGrad = Instance.new("UIGradient")
+	innerGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0.00, Color3.fromHex("#17181E")),
+		ColorSequenceKeypoint.new(1.00, Color3.fromHex("#0C0D10")),
+	})
+	innerGrad.Rotation = 90
+	innerGrad.Parent = button
+
+	local label = Instance.new("TextLabel")
+	label.Name = "ShortcutLabel"
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Text = name
+	label.TextColor3 = Color3.fromHex("#F8F9FA")
+	label.TextSize = 15
+	label.Font = Enum.Font.GothamBold
+	label.TextWrapped = true
+	label.ZIndex = 12
+	label.Parent = button
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 8)
+	padding.PaddingRight = UDim.new(0, 8)
+	padding.Parent = label
+
+	attachAnimatedStroke(button)
+
+	local drag = {
+		active = false,
+		moved = false,
+		input = nil,
+		origin = Vector3.zero,
+		start = Vector2.zero,
+	}
+
+	button.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		if drag.active then
+			return
+		end
+		drag.active = true
+		drag.moved = false
+		drag.origin = input.Position
+		drag.start = Vector2.new(button.Position.X.Offset, button.Position.Y.Offset)
+		local endConnection = nil
+		endConnection = input.Changed:Connect(function()
+			if input.UserInputState ~= Enum.UserInputState.End then
+				return
+			end
+			endConnection:Disconnect()
+			local wasMoved = drag.moved
+			drag.active = false
+			drag.moved = false
+			if not wasMoved then
+				action()
+			end
+		end)
+	end)
+
+	button.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			drag.input = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not drag.active or input ~= drag.input then
+			return
+		end
+		local delta = input.Position - drag.origin
+		if not drag.moved and Vector2.new(delta.X, delta.Y).Magnitude < DRAG_THRESHOLD then
+			return
+		end
+		drag.moved = true
+		local size = shortcutGui.AbsoluteSize
+		local x = math.clamp(drag.start.X + delta.X, 0, math.max(size.X - button.AbsoluteSize.X, 0))
+		local y = math.clamp(drag.start.Y + delta.Y, 0, math.max(size.Y - button.AbsoluteSize.Y, 0))
+		button.Position = UDim2.fromOffset(x, y)
+	end)
+
+	return button
+end
+
+local function setButtonText(btn, txt)
+	local lbl = btn and btn:FindFirstChild("ShortcutLabel")
+	if lbl then
+		lbl.Text = txt
+	end
+end
+
+local function setElementState(element, active)
+	if not element then
+		return
+	end
+	pcall(function()
+		if type(element.Set) == "function" then
+			element:Set(active)
+		elseif type(element.SetValue) == "function" then
+			element:SetValue(active)
+		end
+	end)
+end
+
+local function setLocked(element, locked)
+	if not element then
+		return
+	end
+	pcall(function()
+		if type(element.SetLocked) == "function" then
+			element:SetLocked(locked)
+		elseif locked and type(element.Lock) == "function" then
+			element:Lock()
+		elseif not locked and type(element.Unlock) == "function" then
+			element:Unlock()
+		end
+	end)
+end
+
+-- === Blossom UI Window ===
+local Window = Blossom.new({
+	Title = "Fizard.cc",
+	Logo = "logo",
+	TintLogo = false,
+	Script = "Fizard.lua",
+	Build = "HalfPunch",
+	Theme = "Blossom",
+	Font = "Inter",
+	Size = Vector2.new(640, 480),
+	MinSize = Vector2.new(520, 380),
+	Resizable = true,
+	Favourites = true,
+	Plugins = true,
+})
+
+Window:Category("Combat")
+
+local CombatTab = Window:Tab({ Name = "Combat", Icon = "swords" })
+local AuraSection = CombatTab:Section({ Name = "Kill Aura", Icon = "target", Side = 1, Description = "Fast multi-target hit aura" })
+local GrabCombatSection = CombatTab:Section({ Name = "Grab & Anti Grab", Icon = "hand", Side = 2, Description = "Simultaneous 2-arm & 2-leg anti grab" })
+
+Window:Category("Character")
+
+local PlayerTab = Window:Tab({ Name = "Player", Icon = "user" })
+local SurvivalSection = PlayerTab:Section({ Name = "Survival", Icon = "shield", Side = 1 })
+local AssistSection = PlayerTab:Section({ Name = "Assist", Icon = "zap", Side = 2 })
+
+local MovementTab = Window:Tab({ Name = "Movement", Icon = "footprints" })
+local MoveMainSection = MovementTab:Section({ Name = "Speed & Flight", Icon = "wind", Side = 1 })
+local MovePhysicsSection = MovementTab:Section({ Name = "Physics", Icon = "activity", Side = 2 })
+
+Window:Category("Utility")
+
+local ShortcutsTab = Window:Tab({ Name = "Shortcuts", Icon = "mouse-pointer-click" })
+local ShortcutMovesSection = ShortcutsTab:Section({ Name = "Move Shortcuts", Icon = "play", Side = 1 })
+local ShortcutTogglesSection = ShortcutsTab:Section({ Name = "Toggle Shortcuts", Icon = "toggle-right", Side = 2 })
+
+local SettingsTab = Window:Tab({ Name = "Settings", Icon = "settings" })
+
+local controls = {}
+local loading = false
+
+local flyButton = nil
+local flySlider = nil
+local velocityButton = nil
+local velocitySlider = nil
+local killAuraDistanceSlider = nil
+local killAuraCooldownSlider = nil
+local antiGrabCooldownSlider = nil
+local antiGrabRangeSlider = nil
+
+local function updateFlyButton()
+	setButtonText(flyButton, state.fly and "Fly: ON" or "Fly: OFF")
+end
+
+local function updateVelocityButton()
+	setButtonText(velocityButton, state.velocitySpeed and "Vel: ON" or "Vel: OFF")
+end
+
+local function addToggle(section, id, name, desc, apply)
+	local entry = { kind = "toggle", value = false, apply = apply }
+	entry.element = section:Toggle({
+		Name = name,
+		Desc = desc,
+		Default = false,
+		Callback = function(value)
+			local boolVal = value == true
+			entry.value = boolVal
+			if not loading then
+				apply(boolVal)
+			end
+		end,
+	})
+	controls[id] = entry
+	return entry.element
+end
+
+local function addSlider(section, id, props, apply)
+	local entry = { kind = "slider", value = props.Default, apply = apply }
+	entry.element = section:Slider({
+		Name = props.Name,
+		Desc = props.Desc,
+		Min = props.Min,
+		Max = props.Max,
+		Default = props.Default,
+		Step = props.Step,
+		Decimals = props.Decimals,
+		Suffix = props.Suffix,
+		Callback = function(value)
+			entry.value = value
+			if not loading then
+				apply(value)
+			end
+		end,
+	})
+	if props.Locked then
+		setLocked(entry.element, true)
+	end
+	controls[id] = entry
+	return entry.element
+end
+
+local function setFly(value)
+	local entry = controls.fly
+	if not entry or entry.value == value then
+		return
+	end
+	loading = true
+	entry.value = value
+	setElementState(entry.element, value)
+	loading = false
+	pcall(entry.apply, value)
+end
+
+local function setVelocitySpeed(value)
+	local entry = controls.velocitySpeed
+	if not entry or entry.value == value then
+		return
+	end
+	loading = true
+	entry.value = value
+	setElementState(entry.element, value)
+	loading = false
+	pcall(entry.apply, value)
+end
+
+-- Kill Aura
+addToggle(AuraSection, "killAura", "Kill Aura", "Fast multi-target aura hitting nearby hitboxes", function(value)
+	state.killAura = value
+	setLocked(killAuraDistanceSlider, not value)
+	setLocked(killAuraCooldownSlider, not value)
+	if not value then
+		lastKillAuraHit = 0
+	end
+end)
+
+killAuraDistanceSlider = addSlider(AuraSection, "kill_aura_distance", {
+	Name = "Kill Aura Distance",
+	Desc = "Max target range",
+	Min = 1,
+	Max = 30,
+	Default = 20,
+	Step = 1,
+	Locked = true,
+}, function(value)
+	tune.killAuraDistance = value
+end)
+
+killAuraCooldownSlider = addSlider(AuraSection, "kill_aura_cooldown", {
+	Name = "Kill Aura Cooldown",
+	Desc = "Delay between hits",
+	Min = 0.01,
+	Max = 1,
+	Default = 0.08,
+	Step = 0.01,
+	Decimals = 2,
+	Locked = true,
+}, function(value)
+	tune.killAuraCooldown = value
+end)
+
+-- Grab & Anti Grab (Simultaneous 2-Arm & 2-Leg Aura)
+addToggle(GrabCombatSection, "antiGrab", "Anti Grab (2 Arms & 2 Legs)", "Simultaneously hits both arms and both legs of anyone grabbing you", function(value)
+	state.antiGrab = value
+	setLocked(antiGrabCooldownSlider, not value)
+	setLocked(antiGrabRangeSlider, not value)
+	if not value then
+		grabbedActive = false
+		lastAntiGrabHit = 0
+	end
+end)
+
+antiGrabCooldownSlider = addSlider(GrabCombatSection, "anti_grab_cooldown", {
+	Name = "Limb Hit Interval",
+	Desc = "Cooldown between 2-arm & 2-leg bursts",
+	Min = 0.01,
+	Max = 0.25,
+	Default = 0.02,
+	Step = 0.01,
+	Decimals = 2,
+	Locked = true,
+}, function(value)
+	tune.antiGrabCooldown = value
+end)
+
+antiGrabRangeSlider = addSlider(GrabCombatSection, "anti_grab_range", {
+	Name = "Limb Aura Range",
+	Desc = "Detection radius for grabbers",
+	Min = 4,
+	Max = 25,
+	Default = 14,
+	Step = 1,
+	Locked = true,
+}, function(value)
+	tune.antiGrabRange = value
+end)
+
+addToggle(GrabCombatSection, "grabCooldown", "No Grab Cooldown", "Grab again right away", function(value)
+	state.grabCooldown = value
+	refresh()
+end)
+
+addToggle(GrabCombatSection, "foreverGrab", "Forever Grab", "Grab holds longer and resists breaking", function(value)
+	state.foreverGrab = value
+	rebuildConfig()
+	refresh()
+end)
+
+-- Player
+addToggle(SurvivalSection, "stamina", "Infinite Stamina", "Stamina never drains", function(value)
+	state.stamina = value
+	refresh()
+end)
+
+addToggle(SurvivalSection, "knockout", "Anti Knockout", "No unconscious state on your side", function(value)
+	state.knockout = value
+	refresh()
+end)
+
+addToggle(SurvivalSection, "unbreakable", "Unbreakable Body", "No broken limbs, full limb health", function(value)
+	state.unbreakable = value
+	refresh()
+end)
+
+addToggle(SurvivalSection, "noWallSlam", "No Wall Slam", "Wall and object collisions do not hurt you", function(value)
+	state.noWallSlam = value
+	rebuildConfig()
+end)
+
+addToggle(AssistSection, "saferGrab", "Safer Grab", "Drop to safe defaults while grabbing, then restore", function(value)
+	state.saferGrab = value
+	if not value then
+		saferActive = false
+	end
+end)
+
+player.CharacterAdded:Connect(function()
+	saferActive = false
+end)
+
+addToggle(AssistSection, "autoGuard", "Auto High Guard Block", "Blocks incoming strikes automatically", function(value)
+	state.autoGuard = value
+	rebuildConfig()
+end)
+
+-- Movement
+addToggle(MoveMainSection, "fly", "Fly", "Built-in fly toggle", function(value)
+	state.fly = value
+	setLocked(flySlider, not value)
+	rebuildConfig()
+	refresh()
+	updateFlyButton()
+end)
+
+flySlider = addSlider(MoveMainSection, "fly_speed", {
+	Name = "Fly Speed",
+	Desc = "Speed while flying",
+	Min = 10,
+	Max = 300,
+	Default = 45,
+	Step = 1,
+	Locked = true,
+}, function(value)
+	tune.flySpeed = value
+	if state.fly then
+		rebuildConfig()
+	end
+end)
+
+addToggle(MoveMainSection, "velocitySpeed", "Velocity Speed", "Applies direct horizontal velocity to movement", function(value)
+	state.velocitySpeed = value
+	setLocked(velocitySlider, not value)
+	updateVelocityButton()
+end)
+
+velocitySlider = addSlider(MoveMainSection, "velocity_speed_slider", {
+	Name = "Velocity Speed",
+	Desc = "Horizontal velocity speed value",
+	Min = 5,
+	Max = 200,
+	Default = 32,
+	Step = 1,
+	Locked = true,
+}, function(value)
+	tune.velocitySpeed = value
+end)
+
+addToggle(MovePhysicsSection, "noInertia", "No Slowdown", "Stop and start instantly, no sliding", function(value)
+	state.noInertia = value
+	rebuildConfig()
+end)
+
+addToggle(MovePhysicsSection, "noSlowdown", "Faster Turning", "Fast turning, no slowdown on direction change", function(value)
+	if suspended then
+		suspended.noSlowdown = value
+	else
+		state.noSlowdown = value
+	end
+	rebuildConfig()
+end)
+
+addToggle(MovePhysicsSection, "getUp", "Instant Get Up", "Stand up right after falling", function(value)
+	state.getUp = value
+	rebuildConfig()
+end)
+
+addToggle(MovePhysicsSection, "antiRagdoll", "Anti Ragdoll", "Stay on your feet, no ragdoll from hits", function(value)
+	if suspended then
+		suspended.antiRagdoll = value
+	else
+		state.antiRagdoll = value
+	end
+	rebuildConfig()
+	refresh()
+end)
+
+addToggle(MovePhysicsSection, "wallJump", "Infinite Wall Jump", "Jump off walls without cooldown", function(value)
+	state.wallJump = value
+	rebuildConfig()
+end)
+
+addToggle(MovePhysicsSection, "airControl", "Air Control", "Full directional control while airborne", function(value)
+	state.airControl = value
+end)
+
+-- Shortcuts
+for index, move in MOVES do
+	local button = createShortcut(move.name, move.run, index)
+	addToggle(ShortcutMovesSection, "shortcut_" .. index, move.name, "Draggable button on screen", function(value)
+		button.Visible = value
+	end)
+end
+
+flyButton = createShortcut("Fly", function()
+	setFly(not state.fly)
+end, #MOVES + 1)
+updateFlyButton()
+
+addToggle(ShortcutTogglesSection, "shortcut_fly", "Fly", "Draggable button showing Fly: ON/OFF", function(value)
+	flyButton.Visible = value
+end)
+
+velocityButton = createShortcut("Velocity", function()
+	setVelocitySpeed(not state.velocitySpeed)
+end, #MOVES + 2)
+updateVelocityButton()
+
+addToggle(ShortcutTogglesSection, "shortcut_velocity", "Velocity Speed", "Draggable button showing Vel: ON/OFF", function(value)
+	velocityButton.Visible = value
+end)
+
+local extraAntiGuardButton = createShortcut("Auto Guard", function()
+	local entry = controls.autoGuard
+	if entry then
+		local nextVal = not entry.value
+		loading = true
+		entry.value = nextVal
+		setElementState(entry.element, nextVal)
+		loading = false
+		state.autoGuard = nextVal
+		rebuildConfig()
+		setButtonText(extraAntiGuardButton, nextVal and "Guard: ON" or "Guard: OFF")
+	end
+end, #MOVES + 3)
+setButtonText(extraAntiGuardButton, "Guard: OFF")
+
+addToggle(ShortcutTogglesSection, "shortcut_autoguard", "Auto High Guard", "Extra draggable button for Auto High Guard", function(value)
+	extraAntiGuardButton.Visible = value
+end)
+
+-- Built-in Blossom Settings
+if type(Window.BuildSettings) == "function" then
+	pcall(function()
+		Window:BuildSettings(SettingsTab)
+	end)
+end
+
+if type(Window.SelectTab) == "function" then
+	pcall(function()
+		Window:SelectTab(CombatTab)
+	end)
+end
+
+if type(Window.Notify) == "function" then
+	pcall(function()
+		Window:Notify({
+			Text = "Fizard Hub X loaded with Blossom UI.",
+			Duration = 4,
+			Icon = "check",
+		})
+	end)
+end
